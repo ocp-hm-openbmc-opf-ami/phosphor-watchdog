@@ -178,6 +178,9 @@ void Watchdog::powerStateChangedHandler(
 
 void Watchdog::resetTimeRemaining(bool enableWatchdog)
 {
+    // timeRemaining() is a no-op while the timer is stopped, so clear here
+    preTimeoutInterruptOccurFlag(false);
+
     timeRemaining(interval());
     if (enableWatchdog)
     {
@@ -345,7 +348,7 @@ void Watchdog::timeOutHandler()
 
     // Deliver the interrupt here if the window was too narrow for it to fire
     if (preTimeoutInterruptAction != PreTimeoutInterruptAction::None &&
-        !preTimeoutInterruptOccurFlag())
+        preTimeoutInterval() > 0 && !preTimeoutInterruptOccurFlag())
     {
         preTimeoutHandler();
     }
