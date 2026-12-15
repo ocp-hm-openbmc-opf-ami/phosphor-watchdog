@@ -178,6 +178,9 @@ void Watchdog::powerStateChangedHandler(
 
 void Watchdog::resetTimeRemaining(bool enableWatchdog)
 {
+    // timeRemaining() is a no-op while the timer is stopped, so clear here
+    preTimeoutInterruptOccurFlag(false);
+
     timeRemaining(interval());
     if (enableWatchdog)
     {
@@ -213,15 +216,17 @@ bool Watchdog::enabled(bool value)
 #ifdef UNIT_TESTING
         if (static_cast<uint64_t>(preTimeoutMs) >= interval_ms)
 #else
-        if (preTimeoutMs > 0 && preTimeoutMs >= interval_ms)
+        if (preTimeoutMs > 0 &&
+            static_cast<uint64_t>(preTimeoutMs) > interval_ms)
 #endif
         {
-            log<level::ERR>("watchdog: Invalid PreTimeoutInterval >= Interval, "
+            log<level::ERR>("watchdog: Invalid PreTimeoutInterval > Interval, "
                             "pre-timeout will not be scheduled");
         }
         else if (preTimeoutMs > 0)
         {
-            preTimeoutTimer.restart(milliseconds(interval_ms - preTimeoutMs));
+            preTimeoutTimer.restartOnce(
+                milliseconds(interval_ms - preTimeoutMs));
         }
     }
 
@@ -273,11 +278,11 @@ uint64_t Watchdog::timeRemaining(uint64_t value)
 #ifdef UNIT_TESTING
     if (preTimeoutMs > 0 && value > static_cast<uint64_t>(preTimeoutMs))
 #else
-    if (preTimeoutMs > 0 && value > preTimeoutMs)
+    if (preTimeoutMs > 0 && value >= static_cast<uint64_t>(preTimeoutMs))
 #endif
     {
-        // restart() internally cancels any pending arm before re-arming
-        preTimeoutTimer.restart(milliseconds(value - preTimeoutMs));
+        // restartOnce() cancels any pending arm before re-arming
+        preTimeoutTimer.restartOnce(milliseconds(value - preTimeoutMs));
     }
     else if (preTimeoutTimer.isEnabled())
     {
@@ -321,7 +326,6 @@ void Watchdog::timeOutHandler()
 #else
     PreTimeoutInterruptAction preTimeoutInterruptAction = preTimeoutInterrupt();
 #endif
-    std::string preInterruptActionMessageArgs{};
 
     Action action = expireAction();
     std::string actionMessageArgs{};
@@ -342,9 +346,9 @@ void Watchdog::timeOutHandler()
         preTimeoutTimer.setEnabled(false);
     }
 
-    // Ensures pretimeout action is executed before executing the expire action.
-    auto preTimeoutMs = preTimeoutInterval() * 1000;
-    if (preTimeoutMs > 0 && !preTimeoutInterruptOccurFlag())
+    // Deliver the interrupt here if the window was too narrow for it to fire
+    if (preTimeoutInterruptAction != PreTimeoutInterruptAction::None &&
+        preTimeoutInterval() > 0 && !preTimeoutInterruptOccurFlag())
     {
         preTimeoutHandler();
     }
@@ -505,11 +509,18 @@ void Watchdog::preTimeoutHandler()
         return;
     }
 
+    PreTimeoutInterruptAction preTimeoutInterruptAction = preTimeoutInterrupt();
+
+    // No pre-timeout interrupt is generated
+    if (preTimeoutInterruptAction == Watchdog::PreTimeoutInterruptAction::None)
+    {
+        return;
+    }
+
     const unsigned int instance = getInstanceFromObjectPath(objPath);
     const auto nmiBusName = buildBusName(nmi::busNameBase, instance);
     const auto nmiPath = buildPath(nmi::pathPrefix, instance, nmi::pathSuffix);
 
-    PreTimeoutInterruptAction preTimeoutInterruptAction = preTimeoutInterrupt();
     std::string preInterruptActionMessageArgs{};
 
     switch (preTimeoutInterruptAction)
@@ -553,6 +564,20 @@ void Watchdog::preTimeoutHandler()
             log<level::ERR>("watchdog: Failed to send NMI for pre-timeout",
                             entry("ERROR=%s", e.what()));
         }
+    }
+
+    try
+    {
+        auto signal =
+            bus.new_signal(objPath.data(), "xyz.openbmc_project.Watchdog",
+                           "PreTimeoutInterruptOccurred");
+        signal.append(convertForMessage(preTimeoutInterruptAction).c_str());
+        signal.signal_send();
+    }
+    catch (const sdbusplus::exception_t& e)
+    {
+        log<level::ERR>("watchdog: failed to send pre-timeout interrupt signal",
+                        entry("ERROR=%s", e.what()));
     }
 
     log<level::INFO>("watchdog: pre-timeout interrupt fired");
